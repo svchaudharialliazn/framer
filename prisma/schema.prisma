@@ -1,0 +1,153 @@
+// Reframe — Prisma schema
+//
+// Auth.js v5 Prisma adapter models (Account, Session, User, VerificationToken)
+// follow the field names/types required by @auth/prisma-adapter exactly:
+// https://authjs.dev/getting-started/adapters/prisma
+//
+// Domain models (Job, SharedResult, FeatureFlag) extend User with the
+// application's own billing/credit and job-processing concerns.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Auth.js v5 — Prisma adapter models
+// ─────────────────────────────────────────────────────────────────────────
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Application models
+// ─────────────────────────────────────────────────────────────────────────
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+
+  // Billing / credits — "free" | "pro", managed in application code rather
+  // than a DB enum since it's a 2-value field with no relational meaning.
+  tier String @default("free")
+
+  // Number of upload/analysis credits remaining in the current monthly
+  // period. Free tier defaults to 3/month.
+  monthlyCredits Int @default(3)
+
+  // Start of the current credit period. The app lazily resets
+  // monthlyCredits (rather than via a scheduled job) whenever a request
+  // observes that more than one calendar month has elapsed since this
+  // timestamp.
+  monthlyCreditsResetAt DateTime @default(now())
+
+  accounts Account[]
+  sessions Session[]
+  jobs     Job[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Job {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // "queued" | "processing" | "done" | "failed"
+  status String @default("queued")
+
+  // R2 object key for the uploaded video.
+  videoKey String
+
+  // SHA-256 hex digest of the uploaded video's bytes, used for per-user
+  // deduplication so an identical re-upload doesn't re-run the pipeline or
+  // re-bill a credit.
+  contentHash String
+
+  // Full VisionResult payload once the job completes. Nullable until then.
+  result Json?
+
+  estimatedCostUsd Decimal  @db.Decimal(10, 4)
+  actualCostUsd    Decimal? @db.Decimal(10, 4)
+
+  // Idempotency guard incremented by the worker on each completed write
+  // attempt. Paired with a WHERE-guarded UPDATE (WHERE processingGeneration
+  // = <expected>) so that if BullMQ retries a job after a mid-write crash,
+  // the duplicate write is detected and skipped rather than double-applied.
+  processingGeneration Int @default(0)
+
+  errorCode    String?
+  errorMessage String?
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  completedAt DateTime?
+
+  sharedResult SharedResult?
+
+  // Prevents the same user from double-billing/reprocessing an identical
+  // video upload — the critical dedup constraint.
+  @@unique([userId, contentHash])
+  @@index([userId, createdAt])
+  @@index([status])
+}
+
+model SharedResult {
+  id     String @id @default(cuid())
+  jobId  String @unique
+  job    Job    @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  // Cryptographically random public share token (not the job id) so shared
+  // links can't be used to enumerate or guess other jobs.
+  token String @unique
+
+  expiresAt DateTime?
+  createdAt DateTime  @default(now())
+}
+
+model FeatureFlag {
+  name        String  @id
+  enabled     Boolean @default(false)
+  description String?
+}
